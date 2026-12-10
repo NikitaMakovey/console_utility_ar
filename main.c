@@ -115,6 +115,13 @@ static int read_header(FILE *f, struct member *m, char raw[HDR_LEN])
         return -1;
     }
 
+    /* BSD/macOS long names ("#1/N") keep the name inside the data area */
+    if (memcmp(hdr, "#1/", 3) == 0) {
+        fprintf(stderr, "%s: BSD long-name members (#1/N) are not supported\n",
+                prog);
+        return -1;
+    }
+
     /* name: up to the first '/' (or trailing spaces) */
     size_t n = 0;
     while (n < NAME_LEN && hdr[n] != '/' && hdr[n] != ' ')
@@ -226,7 +233,8 @@ static int cmd_list(const char *archive)
     struct member m;
     int r;
     while ((r = read_header(f, &m, NULL)) == 1) {
-        puts(m.name);
+        if (m.name[0] != '\0') /* skip GNU symbol / long-name tables */
+            puts(m.name);
         if (pass_data(f, NULL, &m) != 0) {
             r = -1;
             break;
@@ -244,6 +252,13 @@ static int cmd_print(const char *archive)
     struct member m;
     int r;
     while ((r = read_header(f, &m, NULL)) == 1) {
+        if (m.name[0] == '\0') { /* skip GNU symbol / long-name tables */
+            if (pass_data(f, NULL, &m) != 0) {
+                r = -1;
+                break;
+            }
+            continue;
+        }
         if (copy_bytes(f, stdout, m.size) != 0) {
             fprintf(stderr, "%s: %s: truncated member\n", prog, m.name);
             r = -1;

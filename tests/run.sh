@@ -51,6 +51,8 @@ if "$BIN" d test.a missing.txt 2>/dev/null; then fail "d of missing member must 
 if "$BIN" t src/even.txt 2>/dev/null; then fail "t of non-archive must fail"; fi
 if "$BIN" t 2>/dev/null; then fail "missing args must fail"; fi
 if "$BIN" q test.a 2>/dev/null; then fail "unknown key must fail"; fi
+printf '!<arch>\n#1/20           0           0     0     100644  28        `\nabc' > bsd.a
+if "$BIN" t bsd.a 2>/dev/null; then fail "BSD long names must be rejected"; fi
 pass "errors are reported with non-zero exit status"
 
 # Interoperability with the system ar, if it understands this format.

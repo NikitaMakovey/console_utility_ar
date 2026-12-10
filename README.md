@@ -50,7 +50,7 @@ $ ./myar d demo.a a.txt
 $ ./myar t demo.a
 b.txt
 
-$ mkdir out && cd out && ../myar x ../demo.a && ls
+$ mkdir out && (cd out && ../myar x ../demo.a) && ls out
 b.txt
 
 $ ./myar d demo.a nope.txt
@@ -93,7 +93,8 @@ Limitations (kept deliberately small, as in the assignment):
   (`dir/file.txt` is stored as `file.txt`);
 - `r` always creates a new archive instead of updating an existing one;
 - no symbol table and no long-name extensions (GNU `//` table, BSD `#1/N`),
-  so archives produced by macOS `ar` cannot be read.
+  so archives produced by macOS `ar` (which always uses `#1/N` names) are
+  rejected with an error; GNU symbol tables are skipped by `t`, `p` and `x`.
 
 ## Project structure
 
