@@ -1,349 +1,378 @@
+/*
+ * A minimal clone of the Unix `ar` archiver (university assignment, 2019).
+ *
+ * Supported commands:
+ *   r ARCHIVE FILE...  create ARCHIVE containing FILE... (overwrites ARCHIVE)
+ *   t ARCHIVE          list member names
+ *   p ARCHIVE          print the contents of all members to stdout
+ *   d ARCHIVE MEMBER   delete MEMBER from ARCHIVE
+ *   x ARCHIVE          extract all members into the current directory
+ *
+ * The on-disk format is the common System V / GNU `ar` format:
+ *
+ *   "!<arch>\n"                       8-byte global magic
+ *   then, for every member:
+ *     60-byte ASCII header, fields space-padded:
+ *       offset  0, 16 bytes  file name terminated by '/'
+ *       offset 16, 12 bytes  modification time (decimal, Unix seconds)
+ *       offset 28,  6 bytes  owner uid (decimal)
+ *       offset 34,  6 bytes  group gid (decimal)
+ *       offset 40,  8 bytes  file mode (octal)
+ *       offset 48, 10 bytes  data size in bytes (decimal)
+ *       offset 58,  2 bytes  terminator "`\n"
+ *     data (size bytes), followed by one '\n' if size is odd
+ *
+ * Long names (> 15 characters) are not supported.
+ */
+
+#include <errno.h>
+#include <libgen.h>
 #include <stdio.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdbool.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
-#define D16 16
-#define D28 28
-#define D34 34
-#define D40 40
-#define D48 48
-#define D58 58
-#define D59 59
-#define MAX_VAL 100000
-#define DEX 10
-/*enum {
-    D10 = 10,
-};*/
+#define AR_MAGIC     "!<arch>\n"
+#define AR_MAGIC_LEN 8
+#define AR_FMAG      "`\n"
+#define HDR_LEN      60
+#define NAME_LEN     16
+#define MAX_NAME     (NAME_LEN - 1) /* one byte is taken by the '/' */
+
+struct member {
+    char name[NAME_LEN + 1];
+    long size;
+    unsigned mode;
+};
+
+static const char *prog = "myar";
+
+static void usage(void)
+{
+    fprintf(stderr,
+            "usage: %s r ARCHIVE FILE...   create archive from files\n"
+            "       %s t ARCHIVE           list members\n"
+            "       %s p ARCHIVE           print members' contents\n"
+            "       %s d ARCHIVE MEMBER    delete a member\n"
+            "       %s x ARCHIVE           extract all members\n",
+            prog, prog, prog, prog, prog);
+}
+
+static FILE *xfopen(const char *path, const char *mode)
+{
+    FILE *f = fopen(path, mode);
+    if (f == NULL)
+        fprintf(stderr, "%s: %s: %s\n", prog, path, strerror(errno));
+    return f;
+}
+
+/* Copies exactly n bytes from in to out (out may be NULL to skip). */
+static int copy_bytes(FILE *in, FILE *out, long n)
+{
+    char buf[8192];
+    while (n > 0) {
+        size_t chunk = n < (long)sizeof buf ? (size_t)n : sizeof buf;
+        size_t got = fread(buf, 1, chunk, in);
+        if (got != chunk)
+            return -1;
+        if (out != NULL && fwrite(buf, 1, got, out) != got)
+            return -1;
+        n -= (long)got;
+    }
+    return 0;
+}
+
+/* Opens an existing archive and checks the global magic. */
+static FILE *open_archive(const char *path)
+{
+    char magic[AR_MAGIC_LEN];
+    FILE *f = xfopen(path, "rb");
+    if (f == NULL)
+        return NULL;
+    if (fread(magic, 1, AR_MAGIC_LEN, f) != AR_MAGIC_LEN ||
+        memcmp(magic, AR_MAGIC, AR_MAGIC_LEN) != 0) {
+        fprintf(stderr, "%s: %s: not an ar archive\n", prog, path);
+        fclose(f);
+        return NULL;
+    }
+    return f;
+}
+
+/*
+ * Reads the next member header. On success fills m, stores the raw header in
+ * raw (if not NULL) and returns 1. Returns 0 at end of archive, -1 on error.
+ */
+static int read_header(FILE *f, struct member *m, char raw[HDR_LEN])
+{
+    char hdr[HDR_LEN];
+    char field[16];
+    size_t got = fread(hdr, 1, HDR_LEN, f);
+    if (got == 0)
+        return 0;
+    if (got != HDR_LEN || memcmp(hdr + 58, AR_FMAG, 2) != 0) {
+        fprintf(stderr, "%s: malformed member header\n", prog);
+        return -1;
+    }
+
+    /* name: up to the first '/' (or trailing spaces) */
+    size_t n = 0;
+    while (n < NAME_LEN && hdr[n] != '/' && hdr[n] != ' ')
+        n++;
+    memcpy(m->name, hdr, n);
+    m->name[n] = '\0';
+
+    memcpy(field, hdr + 40, 8);
+    field[8] = '\0';
+    m->mode = (unsigned)strtoul(field, NULL, 8);
+
+    memcpy(field, hdr + 48, 10);
+    field[10] = '\0';
+    char *end;
+    m->size = strtol(field, &end, 10);
+    if (end == field || m->size < 0) {
+        fprintf(stderr, "%s: malformed member size\n", prog);
+        return -1;
+    }
+
+    if (raw != NULL)
+        memcpy(raw, hdr, HDR_LEN);
+    return 1;
+}
+
+/* Skips (or copies to out) the member data plus its padding byte. */
+static int pass_data(FILE *in, FILE *out, const struct member *m)
+{
+    if (copy_bytes(in, out, m->size) != 0) {
+        fprintf(stderr, "%s: %s: truncated member\n", prog, m->name);
+        return -1;
+    }
+    if (m->size % 2 != 0) {
+        int c = getc(in);
+        if (c != EOF && out != NULL)
+            putc(c, out);
+    }
+    return 0;
+}
+
+static int cmd_create(const char *archive, int nfiles, char **files)
+{
+    FILE *out = xfopen(archive, "wb");
+    if (out == NULL)
+        return 1;
+    fputs(AR_MAGIC, out);
+
+    int rc = 0;
+    for (int i = 0; i < nfiles; i++) {
+        struct stat st;
+        if (stat(files[i], &st) == -1) {
+            fprintf(stderr, "%s: %s: %s\n", prog, files[i], strerror(errno));
+            rc = 1;
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            fprintf(stderr, "%s: %s: not a regular file\n", prog, files[i]);
+            rc = 1;
+            continue;
+        }
+
+        char pathbuf[4096];
+        snprintf(pathbuf, sizeof pathbuf, "%s", files[i]);
+        const char *name = basename(pathbuf);
+        if (strlen(name) > MAX_NAME) {
+            fprintf(stderr, "%s: %s: name longer than %d characters\n",
+                    prog, name, MAX_NAME);
+            rc = 1;
+            continue;
+        }
+
+        FILE *in = xfopen(files[i], "rb");
+        if (in == NULL) {
+            rc = 1;
+            continue;
+        }
+
+        char hdr[HDR_LEN + 1]; /* +1 for snprintf's terminating NUL */
+        char namefield[NAME_LEN + 1];
+        snprintf(namefield, sizeof namefield, "%s/", name);
+        snprintf(hdr, sizeof hdr, "%-16s%-12lld%-6u%-6u%-8o%-10lld" AR_FMAG,
+                 namefield, (long long)st.st_mtime,
+                 (unsigned)st.st_uid % 1000000u, (unsigned)st.st_gid % 1000000u,
+                 (unsigned)(st.st_mode & 07777), (long long)st.st_size);
+        fwrite(hdr, 1, HDR_LEN, out);
+
+        long size = (long)st.st_size;
+        if (copy_bytes(in, out, size) != 0) {
+            fprintf(stderr, "%s: %s: read error\n", prog, files[i]);
+            rc = 1;
+        }
+        if (size % 2 != 0)
+            putc('\n', out);
+        fclose(in);
+    }
+
+    if (fclose(out) != 0) {
+        fprintf(stderr, "%s: %s: %s\n", prog, archive, strerror(errno));
+        rc = 1;
+    }
+    return rc;
+}
+
+static int cmd_list(const char *archive)
+{
+    FILE *f = open_archive(archive);
+    if (f == NULL)
+        return 1;
+    struct member m;
+    int r;
+    while ((r = read_header(f, &m, NULL)) == 1) {
+        puts(m.name);
+        if (pass_data(f, NULL, &m) != 0) {
+            r = -1;
+            break;
+        }
+    }
+    fclose(f);
+    return r < 0;
+}
+
+static int cmd_print(const char *archive)
+{
+    FILE *f = open_archive(archive);
+    if (f == NULL)
+        return 1;
+    struct member m;
+    int r;
+    while ((r = read_header(f, &m, NULL)) == 1) {
+        if (copy_bytes(f, stdout, m.size) != 0) {
+            fprintf(stderr, "%s: %s: truncated member\n", prog, m.name);
+            r = -1;
+            break;
+        }
+        if (m.size % 2 != 0)
+            getc(f);
+    }
+    fclose(f);
+    return r < 0;
+}
+
+static int cmd_delete(const char *archive, const char *target)
+{
+    FILE *in = open_archive(archive);
+    if (in == NULL)
+        return 1;
+
+    char tmp_path[4096];
+    snprintf(tmp_path, sizeof tmp_path, "%s.tmp", archive);
+    FILE *out = xfopen(tmp_path, "wb");
+    if (out == NULL) {
+        fclose(in);
+        return 1;
+    }
+    fputs(AR_MAGIC, out);
+
+    struct member m;
+    char raw[HDR_LEN];
+    int r, found = 0;
+    while ((r = read_header(in, &m, raw)) == 1) {
+        int skip = !found && strcmp(m.name, target) == 0;
+        if (skip)
+            found = 1;
+        else
+            fwrite(raw, 1, HDR_LEN, out);
+        if (pass_data(in, skip ? NULL : out, &m) != 0) {
+            r = -1;
+            break;
+        }
+    }
+    fclose(in);
+
+    if (fclose(out) != 0 || r < 0) {
+        remove(tmp_path);
+        return 1;
+    }
+    if (!found) {
+        fprintf(stderr, "%s: %s: no such member\n", prog, target);
+        remove(tmp_path);
+        return 1;
+    }
+    if (rename(tmp_path, archive) != 0) {
+        fprintf(stderr, "%s: %s: %s\n", prog, archive, strerror(errno));
+        remove(tmp_path);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_extract(const char *archive)
+{
+    FILE *f = open_archive(archive);
+    if (f == NULL)
+        return 1;
+    struct member m;
+    int r, rc = 0;
+    while ((r = read_header(f, &m, NULL)) == 1) {
+        if (m.name[0] == '\0' || strcmp(m.name, ".") == 0 ||
+            strcmp(m.name, "..") == 0) {
+            /* special GNU members (symbol table, long-name table) or unsafe names */
+            if (pass_data(f, NULL, &m) != 0) {
+                r = -1;
+                break;
+            }
+            continue;
+        }
+        FILE *out = xfopen(m.name, "wb");
+        if (out == NULL) {
+            rc = 1;
+            if (pass_data(f, NULL, &m) != 0) {
+                r = -1;
+                break;
+            }
+            continue;
+        }
+        if (copy_bytes(f, out, m.size) != 0) {
+            fprintf(stderr, "%s: %s: truncated member\n", prog, m.name);
+            fclose(out);
+            r = -1;
+            break;
+        }
+        if (m.size % 2 != 0)
+            getc(f);
+        fclose(out);
+        if (m.mode != 0)
+            chmod(m.name, m.mode & 0777);
+    }
+    fclose(f);
+    return r < 0 || rc;
+}
 
 int main(int argc, char *argv[])
 {
-    FILE *output_file, *reading_file;
-    if(*(argv[1] + 1) != 0)
-    {
-        //create verification of correct key
-        //if pointer of next character is NULL then
-        //x == 0 and everything is ok
-        //else x != 0 and catch the exception for this error
-        printf("%s is incorrect key\n", argv[1]);
-    } else
-        switch (*argv[1])
-        {
-            case 'r':
-                //create archive file that includes itself a file from current directory
-                output_file = fopen(argv[2], "w"); //create archive file for recording of files
-                fprintf(output_file, "!<arch>\n");
+    if (argc < 3 || argv[1][0] == '\0' || argv[1][1] != '\0') {
+        usage();
+        return 2;
+    }
 
-                struct stat st;
-                if (stat(argv[2], &st) == -1) // if not successful filling of structure
-                {
-                    perror("stat");
-                    return 1;
-                }
-
-                FILE *input_file;
-
-                for(int j = 3; j < argc; j++)
-                {
-                    input_file = fopen(argv[j], "r");
-
-                    int c;
-                    long size_count = 0;
-                    char * file_array = malloc(sizeof(char));
-                    while ((c = getc(input_file)) != EOF)
-                    {
-                        size_count++;
-                        file_array = realloc(file_array, size_count * sizeof(char));
-                        file_array[size_count - 1] = (char)c;
-                    }
-
-                    char header[60]; //create header of archive file
-                    memset(header, 0x20, 60); //fill spaces all 60 bytes
-                    header[sprintf(header, "%s%c", argv[j], '/')] = 0x20;
-                    header[sprintf(header + D16, "%ld", st.st_mtime) + D16] = 0x20;
-                    header[sprintf(header + D28, "%d", st.st_uid) + D28] = 0x20;
-                    header[sprintf(header + D34, "%d", st.st_gid) + D34] = 0x20;
-                    header[sprintf(header + D40, "%o", st.st_mode & 0xFFF) + D40] = 0x20;
-                    header[sprintf(header + D48, "%ld", size_count) + D48] = 0x20;
-                    header[sprintf(header + D58, "%c%c", 0x60, 0x0A) + D58] = 0x20;
-
-                    for (int i = 0; i < 60; i++)
-                    {
-                        fprintf(output_file, "%c", header[i]);
-                    }
-                    for (long i = 0; i < size_count; i++)
-                    {
-                        fprintf(output_file, "%c", file_array[i]);
-                    }
-                    if(file_array[size_count - 1] != '\n') //for correct work with recording
-                    {
-                        fprintf(output_file, "%c", '\n');
-                    }
-
-                    free(file_array);
-
-                    fclose(input_file);
-
-                }
-                fclose(output_file);
-                break;
-            case 't':
-                //show filenames of all files in archive file
-                reading_file = fopen(argv[2], "r");
-                int fc;
-                char * filename = malloc(MAX_VAL);
-                int index = 0;
-                int size_index_ = D48;
-                long size_file = 0;
-                bool ifPoint_ = false;
-                bool ifSlash_ = false;
-                int control_slash = 0;
-                while ((fc = getc(reading_file)) != EOF)
-                {
-                    filename[index] = (char)fc;
-                    index++;
-                    if(ifPoint_ && ifSlash_ && fc == '\n' && index == 60)
-                    {
-                        for(int i = 0; i < control_slash; i++)
-                        {
-                            printf("%c", filename[i]);
-                        }
-                        printf("\n");
-                        while (filename[size_index_] != ' ')
-                        {
-                            size_file = size_file * DEX + ((int)filename[size_index_] - D48);
-                            size_index_++;
-                        }
-                        size_index_ = D48;
-                        for(long i = 0; i < size_file; i++)
-                        {
-                            int tmp = getc(reading_file);
-                        }
-                        size_file = 0;
-                        ifPoint_ = false;
-                        ifSlash_ = false;
-                        index = 0;
-                    }
-                    if(fc == '/' && index <= D16 && !ifSlash_)
-                    {
-                        ifSlash_ = true;
-                        control_slash = index - 1;
-                    }
-                    if(fc == '`' && index == D59 && !ifPoint_)
-                    {
-                        ifPoint_ = true;
-                    }
-                    if(fc == '\n')
-                    {
-                        index = 0;
-                    }
-                }
-                free(filename);
-
-                fclose(reading_file);
-                break;
-            case 'p':
-                //show content of all files in archive file
-                reading_file = fopen(argv[2], "r");
-                char * stroke = malloc(MAX_VAL);
-                int i = 0;
-                int ch;
-                bool ifPoint = false;
-                bool ifSlash = false;
-                bool ifForbid = false;
-                bool ifOutput = false;
-                while((ch = getc(reading_file)) != EOF)
-                {
-                    if(i % MAX_VAL == MAX_VAL - 1)
-                    {
-                        stroke = realloc(stroke, sizeof(stroke) * MAX_VAL);
-                    }
-                    stroke[i] = (char)ch;
-                    if(ch == '/')
-                        ifSlash = true;
-                    if(ch == 0x60 && i == D58)
-                        ifPoint = true;
-                    if(ch == 0x0A && ifPoint && ifSlash)
-                    {
-                        ifOutput = false;
-                        ifForbid = true;
-                    }
-                    i++;
-                    if(ch == '\n' && ifOutput)
-                    {
-                        for(int j = 0; j < i; j++)
-                            printf("%c", stroke[j]);
-                        ifSlash = false;
-                        ifPoint = false;
-                    }
-                    if(ifForbid && ch == '\n')
-                    {
-                        ifForbid = false;
-                        ifOutput = true;
-                        ifSlash = false;
-                        ifPoint = false;
-                    }
-                    if(ch == '\n')
-                        i = 0;
-                }
-                free(stroke);
-
-                fclose(reading_file);
-                break;
-            case 'd':
-                //delete choice file in archive file
-                reading_file = fopen(argv[2], "r");
-                output_file = fopen("h6R6i6ttTweBD40jokeTy1288tyd.ar", "w");
-                char * active_stroke = malloc(MAX_VAL);
-                int j = 0;
-                bool ifNoWrite = false;
-                int sizeof_file = 0;
-                int cur_ch;
-                int size_index = D48;
-                int len_filename = 0;
-                while(*(argv[3] + j) != '\0')
-                {
-                    len_filename++;
-                    j++;
-                }
-                j = 0;
-                while((cur_ch = getc(reading_file)) != EOF)
-                {
-                    if(j % MAX_VAL == MAX_VAL - 1)
-                    {
-                        active_stroke = realloc(active_stroke, sizeof(active_stroke) * MAX_VAL);
-                    }
-                    active_stroke[j] = (char)cur_ch;
-                    j++;
-                    if(cur_ch == '\n')
-                    {
-                        int tmp_i = 0;
-                        while(active_stroke[tmp_i] == *(argv[3] + tmp_i))
-                        {
-                            if(tmp_i + 1 == len_filename && active_stroke[tmp_i + 1] == '/')
-                            {
-                                while (active_stroke[size_index] != ' ')
-                                {
-                                    sizeof_file = sizeof_file * DEX + ((int)active_stroke[size_index] - D48);
-                                    size_index++;
-                                }
-                                size_index = D48;
-                                ifNoWrite = true;
-                                sizeof_file++;
-                            }
-                            tmp_i++;
-                        }
-                        if(!ifNoWrite)
-                        {
-                            for(int i = 0; i < j; i++)
-                            {
-                                fprintf(output_file, "%c", active_stroke[i]);
-                            }
-                        }
-                        j = 0;
-                    }
-
-                    if(ifNoWrite)
-                    {
-                        if(sizeof_file == 0)
-                            ifNoWrite = false;
-                        sizeof_file--;
-                    }
-                }
-                free(active_stroke);
-                fclose(reading_file);
-                fclose(output_file);
-
-                output_file = fopen(argv[2], "w");
-                reading_file = fopen("h6R6i6ttTweBD40jokeTy1288tyd.ar", "r");
-                while((cur_ch = getc(reading_file)) != EOF)
-                {
-                    fprintf(output_file, "%c", cur_ch);
-                }
-                fclose(reading_file);
-                fclose(output_file);
-
-                //delete time file in the current directory
-                if (-1 == remove("h6R6i6ttTweBD40jokeTy1288tyd.ar"))
-                    printf("Error with deleted file\n");
-
-                break;
-            case 'x':
-                //export all files from archive file
-                reading_file = fopen(argv[2], "r");
-                char ** filenames; //table of names of files
-                filenames = malloc(sizeof(char *) * MAX_VAL);
-                for(int i = 0; i < MAX_VAL / (DEX * DEX); i++)
-                {
-                    filenames[i] = malloc(sizeof(char) * MAX_VAL / (DEX * DEX));
-                }
-                char * work_line = malloc(MAX_VAL);
-                int f_index = 0;
-                int t_index = 0;
-                int char_f;
-                while((char_f = getc(reading_file)) != EOF)
-                {
-                    if(t_index % MAX_VAL == MAX_VAL - 1)
-                    {
-                        work_line = realloc(work_line, sizeof(work_line) * MAX_VAL);
-                    }
-                    work_line[t_index] = (char)char_f;
-                    t_index++;
-                    if(
-                            char_f == '\n' &&
-                            t_index == 60)
-                    {
-                        if(work_line[D58] == '`')
-                        {
-                            int i = 0;
-                            while (work_line[i] != '/')
-                            {
-                                if (i > D16 - 1)
-                                {
-                                    i = 0;
-                                    break;
-                                }
-                                filenames[f_index][i] = work_line[i];
-                                i++;
-                            }
-                            if (i != 0)
-                            {
-                                int j = D48;
-                                int size_of = 0;
-                                while (work_line[j] != ' ')
-                                {
-                                    size_of = size_of * DEX + ((int) work_line[j] - D48);
-                                    j++;
-                                }
-                                output_file = fopen(filenames[f_index], "w");
-                                f_index++;
-                                for (int q = 0; q < size_of; q++)
-                                {
-                                    int c = getc(reading_file);
-                                    fprintf(output_file, "%c", c);
-                                }
-                                fclose(output_file);
-                            }
-                        }
-                        t_index = 0;
-                    }
-
-                    if(char_f == '\n')
-                    {
-                        t_index = 0;
-                    }
-                }
-                free(work_line);
-                fclose(reading_file);
-
-                break;
-            default:
-                // if user write down incorrect key
-                printf("%s is incorrect key\n", argv[1]);
-        }
-
-    return 0;
+    const char *archive = argv[2];
+    switch (argv[1][0]) {
+    case 'r':
+        if (argc < 4)
+            break;
+        return cmd_create(archive, argc - 3, argv + 3);
+    case 't':
+        return cmd_list(archive);
+    case 'p':
+        return cmd_print(archive);
+    case 'd':
+        if (argc != 4)
+            break;
+        return cmd_delete(archive, argv[3]);
+    case 'x':
+        return cmd_extract(archive);
+    default:
+        fprintf(stderr, "%s: %s is an incorrect key\n", prog, argv[1]);
+        break;
+    }
+    usage();
+    return 2;
 }
