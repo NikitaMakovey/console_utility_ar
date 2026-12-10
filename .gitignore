@@ -1,0 +1,17 @@
+# build output
+/myar
+*.o
+*.dSYM/
+
+# test scratch directory
+/tests/tmp/
+
+# archives and temp files
+*.a
+*.ar
+*.tmp
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
